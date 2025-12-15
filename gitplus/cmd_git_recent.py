@@ -68,21 +68,49 @@ if args.checkout:
 
 nth_branch = execute_command or merge or merge_nth
 
-branches = git.get_branches(remote, merged=merged, no_merged=no_merged, all=get_all)
-for branch in branches:
-    if "HEAD detached" in branch:
-        continue
-    cmd = 'log ' + branch + ' -1 --format=%at --'
-    success, result = git.execute_git(cmd, output=False)
-    if not success:
-        mod_sys.stderr.write(cmd)
-        mod_sys.stderr.write(result)
-        mod_sys.exit(1)
+# Build git for-each-ref command for better performance
+ref_patterns = []
+if get_all:
+    ref_patterns = ['refs/heads/', 'refs/remotes/']
+elif remote:
+    ref_patterns = ['refs/remotes/']
+else:
+    ref_patterns = ['refs/heads/']
 
-    time_diff_seconds = int(now) - int(result)
-    if (not success) or (len(result.strip()) == 0):
-        print('Cannot find the age of %s' % branch)
-    elif brief:
+# Build command with merged/no-merged flags
+cmd_parts = ['for-each-ref', '--format=%(committerdate:unix) %(refname:short)']
+if merged:
+    cmd_parts.append('--merged=HEAD')
+if no_merged:
+    cmd_parts.append('--no-merged=HEAD')
+cmd_parts.extend(ref_patterns)
+
+success, result = git.execute_git(cmd_parts, output=False)
+if not success:
+    mod_sys.stderr.write(' '.join(cmd_parts))
+    mod_sys.stderr.write(result)
+    mod_sys.exit(1)
+
+# Parse the output
+for line in result.strip().split('\n'):
+    if not line.strip():
+        continue
+    parts = line.strip().split(' ', 1)
+    if len(parts) != 2:
+        continue
+
+    timestamp_str, branch = parts
+    try:
+        timestamp = int(timestamp_str)
+    except ValueError:
+        continue
+
+    # Skip HEAD detached entries
+    if "HEAD" in branch and "->" in branch:
+        continue
+
+    time_diff_seconds = int(now) - timestamp
+    if brief:
         times_and_branches.append((time_diff_seconds, branch))
     else:
         time_diff_days = int((float(time_diff_seconds) / (60*60*24)) * 100) / 100.
