@@ -17,6 +17,7 @@ import sys
 import os
 import os.path as path
 import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import git
 from . import utils
@@ -39,64 +40,72 @@ def is_ignored(project: str) -> bool:
     return project in ignore_projects
 
 
-def process_dir(dirname: str, depth: int) -> None:
+def collect_repositories(dirname: str, depth: int, repositories: List[Tuple[str, str]]) -> None:
+    """Collect all git repositories in the directory tree."""
     abs_dir_name = os.path.abspath(dirname)
     for file_name in os.listdir(dirname):
         if not single_project or single_project == file_name:
-            os.chdir(abs_dir_name)
+            full_path = os.path.join(abs_dir_name, file_name)
 
-            if path.isdir(file_name):
-                if path.exists('%s/.git' % file_name):
-                    process_project(abs_dir_name, file_name)
-
-                    if show_progress and group_by_output:
-                        print('*', end=' ')
-                        sys.stdout.flush()
+            if path.isdir(full_path):
+                if path.exists('%s/.git' % full_path):
+                    if not is_ignored(file_name):
+                        repositories.append((abs_dir_name, file_name))
                 elif depth > 1:
-                    process_dir(os.path.join(abs_dir_name, file_name), depth - 1)
+                    collect_repositories(full_path, depth - 1, repositories)
 
 
-def process_project(current_path: str, file_name: str) -> None:
-    if is_ignored(file_name):
-        return
-
+def execute_on_project(current_path: str, file_name: str, git_cmd: List[str],
+                       grep_pattern: Optional[str], check_if_changed: bool,
+                       is_grouped: bool) -> Tuple[str, str]:
+    """Execute git command on a single project. Returns (project_name, output)."""
     dir_path = '%s/%s' % (current_path, file_name)
-    os.chdir(dir_path)
 
     output = ''
-
-    if group_by_output:
-        do_output = False
-    else:
-        do_output = True
-
-    if not group_by_output:
-        print('%s:' % file_name)
-
     execute = True
-    if only_if_changed:
-        execute = git.is_changed()
+
+    if check_if_changed:
+        # Run git status --porcelain in the project directory
+        check_cmd = ['git', '-C', dir_path, 'status', '--porcelain']
+        executed, result = git.execute_command(check_cmd, output=False)
+        merge_not_finished = path.exists('%s/.git/MERGE_HEAD' % dir_path)
+        execute = bool(result.strip() or merge_not_finished)
         if not execute:
             output = PREFIX + 'Not changed'
-            if do_output:
-                print(output)
 
     if execute:
-        executed, result = git.execute_command(git_command, output=do_output, prefix=PREFIX, grep=grep)
+        # Prepend -C flag to run git command in the project directory
+        if git_cmd[0] == 'git':
+            cmd_with_dir = [git_cmd[0], '-C', dir_path] + git_cmd[1:]
+        else:
+            # For non-git commands (like gitk), change directory
+            original_dir = os.getcwd()
+            try:
+                os.chdir(dir_path)
+                executed, result = git.execute_command(git_cmd, output=False, prefix=PREFIX, grep=grep_pattern)
+                result = result.rstrip()
+            finally:
+                os.chdir(original_dir)
+
+            if not executed:
+                output = '\tError executing:%s:%s' % (git_cmd, result)
+            elif result:
+                output = result
+            else:
+                output = '\tOK'
+            return (file_name, output)
+
+        executed, result = git.execute_command(cmd_with_dir, output=False, prefix=PREFIX, grep=grep_pattern)
         result = result.rstrip()
 
         if not executed:
-            output = '\tError executing:%s:%s' % (git_command, result)
+            output = '\tError executing:%s:%s' % (git_cmd, result)
         elif result:
             output = result
         else:
             output = '\tOK'
 
-    if group_by_output:
-        if output in outputs:
-            outputs[output].append(file_name)
-        else:
-            outputs[output] = [file_name]
+    return (file_name, output)
 
 show_progress = True
 
@@ -191,12 +200,48 @@ print('-------------------------------------------------------------------------
 # Used when group_by_output == True, keys are output, values are a list of projects
 outputs: Dict[str, List[str]] = {}
 
+# Collect all repositories first
+repositories: List[Tuple[str, str]] = []
+collect_repositories(os.getcwd(), depth, repositories)
+
 if show_progress and group_by_output:
     print('Progress:', end=' ')
     sys.stdout.flush()
 
-# Execute command on all subdirectories:
-process_dir(os.getcwd(), depth)
+# Determine number of workers (max 10 to avoid overwhelming the system)
+max_workers = min(10, len(repositories)) if repositories else 1
+
+# Execute commands in parallel using ThreadPoolExecutor
+with ThreadPoolExecutor(max_workers=max_workers) as executor:
+    # Submit all tasks
+    future_to_project = {
+        executor.submit(execute_on_project, current_path, file_name, git_command,
+                       grep, only_if_changed, group_by_output): (current_path, file_name)
+        for current_path, file_name in repositories
+    }
+
+    # Process results as they complete
+    for future in as_completed(future_to_project):
+        current_path, file_name = future_to_project[future]
+        try:
+            project_name, output = future.result()
+
+            if show_progress and group_by_output:
+                print('*', end=' ')
+                sys.stdout.flush()
+
+            if group_by_output:
+                if output in outputs:
+                    outputs[output].append(project_name)
+                else:
+                    outputs[output] = [project_name]
+            else:
+                # Output immediately for non-grouped mode
+                print('%s:' % project_name)
+                print(output)
+
+        except Exception as exc:
+            print(f'\n{file_name} generated an exception: {exc}')
 
 if show_progress and group_by_output:
     print()
